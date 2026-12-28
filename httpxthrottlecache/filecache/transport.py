@@ -162,6 +162,7 @@ class _TeeCore:
         self.tmp = path.with_name(path.name + ".tmp")
         self.lock = FileLock(str(path) + ".lock") if locking else None
         self.fh = None
+        self.complete = False
         if last_modified:
             self.mtime = int(parsedate_to_datetime(last_modified).timestamp())
         else:
@@ -184,11 +185,17 @@ class _TeeCore:
 
     def finalize(self):
         try:
-            if self.fh and not self.fh.closed:
-                self.fh.flush()
-                os.fsync(self.fh.fileno())
+            if not self.fh or self.fh.closed:
+                return
+            if not self.complete:
+                # Read error or early close: never commit a partial body
                 self.fh.close()
-                os.replace(self.tmp, self.path)
+                self.tmp.unlink(missing_ok=True)
+                return
+            self.fh.flush()
+            os.fsync(self.fh.fileno())
+            self.fh.close()
+            os.replace(self.tmp, self.path)
             try:
                 meta_path = self.path.with_suffix(self.path.suffix + ".meta")
                 headers = {
@@ -215,6 +222,7 @@ class _TeeToDisk(httpx.SyncByteStream):
             for chunk in self.core.resp.iter_raw():
                 self.core.write(chunk)
                 yield chunk
+            self.core.complete = True
         finally:
             self.core.finalize()
 
