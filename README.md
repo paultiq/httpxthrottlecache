@@ -160,7 +160,21 @@ The FileCache implementation stores files as the raw bytes plus a .meta sidecar.
 
 FileCache uses [FileLock](https://pypi.org/project/filelock/) to ensure only one writer to a cached object. This means that (currently) multiple simultaneous cache misses will stack up waiting to write to file. This locking is intended mainly to allow multiple processes to share the same cache. 
 
-FileCache initially stages data to a .tmp file, then upon completion, copies to the final file. 
+FileCache initially stages data to a .tmp file, then upon completion, renames it to the final file. 
+
+The .meta records the modification time and size of the body it describes. If they don't match the body file, the entry is ignored and fetched again. This includes entries written by 0.7.1 and earlier, and files copied without preserving modification times.
+
+On Windows, a cached file can't be replaced while a response is still streaming from it. The new response is returned but not cached.
+
+Custom transports must raise if a body ends early. FileCache treats a stream that ends normally as complete and does not compare it with Content-Length.
+
+For large cached files (8 MiB and above) in synchronous code, use `client.stream()` and process the chunks instead of calling `client.get()`, which assembles the whole body in memory. In a local test with a 16 MB cached file, streaming was significantly faster.
+
+```py
+with client.stream("GET", url) as response:
+    for chunk in response.iter_bytes():
+        process(chunk)
+```
 
 No cache cleanup is done - that's your problem.
 
