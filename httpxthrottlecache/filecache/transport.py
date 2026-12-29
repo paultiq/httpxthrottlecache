@@ -11,10 +11,11 @@ import re
 import time
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
-from typing import Callable, Iterator, Optional, Tuple, Union, cast
+from typing import Any, BinaryIO, Callable, Iterator, Optional, Tuple, Union, cast
 from urllib.parse import quote, unquote
 
 import aiofiles
+import aiofiles.threadpool
 from filelock import AsyncFileLock, FileLock
 
 from .._compat import httpx
@@ -39,38 +40,51 @@ class AlreadyLockedError(Exception):
     pass
 
 
+def _body_id(st: os.stat_result) -> list[int]:
+    """Label one version of a body file. Renaming the file keeps both values."""
+    return [st.st_mtime_ns, st.st_size]
+
+
+def _commit(tmp: Path, path: Path, meta: dict[str, Any]) -> None:
+    """Publish a closed body file, then the metadata that names that version."""
+    meta["body_id"] = _body_id(tmp.stat())
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        # Windows: a reader has the old body open. Keep the old entry.
+        logger.warning("Could not replace %s, not caching this response", path)
+        tmp.unlink(missing_ok=True)
+        return
+    path.with_suffix(path.suffix + ".meta").write_text(json.dumps(meta))
+
+
 class DualFileStream(httpx.SyncByteStream, httpx.AsyncByteStream):
     def __init__(
         self,
-        path: Path,
+        file: BinaryIO,
         chunk_size: int = 1024 * 1024,
         on_close: Optional[Callable[[], None]] = None,
         async_on_close: Optional[Callable[[], None]] = None,
     ):
-        self.path, self.chunk_size = Path(path), chunk_size
+        self.file, self.chunk_size = file, chunk_size
         self.on_close, self.async_on_close = on_close, async_on_close
 
     def __iter__(self):
-        with open(self.path, "rb") as f:
-            while True:
-                b = f.read(self.chunk_size)
-                if not b:
-                    break
-                yield b
+        while b := self.file.read(self.chunk_size):
+            yield b
 
     def close(self) -> None:
+        self.file.close()
         if self.on_close:  # pragma: no cover
             self.on_close()
 
     async def __aiter__(self):
-        async with aiofiles.open(self.path, "rb") as f:
-            while True:
-                b = await f.read(self.chunk_size)
-                if not b:
-                    break
-                yield b
+        f = aiofiles.threadpool.wrap(self.file)
+        while b := await f.read(self.chunk_size):
+            yield b
 
     async def aclose(self) -> None:
+        self.file.close()
         if self.async_on_close:  # pragma: no cover
             await self.async_on_close()
 
@@ -85,11 +99,24 @@ class FileCache:
     def _meta_path(self, p: Path) -> Path:
         return p.with_suffix(p.suffix + ".meta")
 
-    def _load_meta(self, p: Path) -> dict[str, str]:
+    def _load_meta(self, p: Path) -> dict[str, Any]:
         try:
             return json.loads(self._meta_path(p).read_text())
-        except FileNotFoundError:  # pragma: no cover
+        except (FileNotFoundError, ValueError):  # ValueError: partly written
             return {}
+
+    def open_entry(self, p: Path) -> Optional[tuple[BinaryIO, dict[str, Any]]]:
+        """Open a body with its metadata, or return None if they are not the same version."""
+        try:
+            f = open(p, "rb")
+        except FileNotFoundError:  # pragma: no cover
+            return None
+        meta = self._load_meta(p)
+        if meta.get("body_id") == _body_id(os.fstat(f.fileno())):
+            return f, meta
+        f.close()
+        logger.info("Body and metadata do not match, ignoring cached %s", p)
+        return None
 
     def to_path(self, host: str, path: str, query: str) -> Path:
         """Map a request to a cache file path. Pure: does not touch the filesystem.
@@ -145,9 +172,9 @@ class FileCache:
             lock.acquire()
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(b"")
-            meta = {"fetched": fetched, "origin_lm": None, "status": status_code, "location": location}
-            self._meta_path(p).write_text(json.dumps(meta))
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_bytes(b"")
+            _commit(tmp, p, {"fetched": fetched, "origin_lm": None, "status": status_code, "location": location})
         finally:
             if lock:
                 lock.release()
@@ -195,17 +222,11 @@ class _TeeCore:
             self.fh.flush()
             os.fsync(self.fh.fileno())
             self.fh.close()
-            os.replace(self.tmp, self.path)
-            try:
-                meta_path = self.path.with_suffix(self.path.suffix + ".meta")
-                headers = {
-                    "content-type": self.resp.headers.get("content-type"),
-                    "content-encoding": self.resp.headers.get("content-encoding"),
-                }
-
-                meta_path.write_text(json.dumps({"fetched": self.atime, "origin_lm": self.mtime, "headers": headers}))
-            except FileNotFoundError:  # pragma: no cover
-                pass
+            headers = {
+                "content-type": self.resp.headers.get("content-type"),
+                "content-encoding": self.resp.headers.get("content-encoding"),
+            }
+            _commit(self.tmp, self.path, {"fetched": self.atime, "origin_lm": self.mtime, "headers": headers})
         finally:
             if self.lock and getattr(self.lock, "is_locked", False):
                 self.lock.release()
@@ -258,13 +279,11 @@ class _AsyncTeeToDisk(httpx.AsyncByteStream):
                 async for chunk in self.resp.aiter_raw():
                     await f.write(chunk)
                     yield chunk
-            os.replace(self.tmp, self.path)
-            async with aiofiles.open(self.path.with_suffix(self.path.suffix + ".meta"), "w") as m:
-                headers = {
-                    "content-type": self.resp.headers.get("content-type"),
-                    "content-encoding": self.resp.headers.get("content-encoding"),
-                }
-                await m.write(json.dumps({"fetched": self.atime, "origin_lm": self.mtime, "headers": headers}))
+            headers = {
+                "content-type": self.resp.headers.get("content-type"),
+                "content-encoding": self.resp.headers.get("content-encoding"),
+            }
+            _commit(self.tmp, self.path, {"fetched": self.atime, "origin_lm": self.mtime, "headers": headers})
         finally:
             if self.lock and getattr(self.lock, "is_locked", False):
                 await self.lock.release()
@@ -294,15 +313,15 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         self.transport = transport or httpx.HTTPTransport()
         self.cache_rules = cache_rules
 
-    def _cache_hit_response(self, req: httpx.Request, path: Path, status_code: int = 200):
+    def _cache_hit_response(self, req: httpx.Request, f: BinaryIO, meta: dict[str, Any], status_code: int = 200):
         """
         TODO: More carefully consider async here. read_text, read_bytes both are blocking.
 
         Large files are streamed async, so the only blocking events here are for reading small(ish) files
         """
-        meta = json.loads(path.with_suffix(path.suffix + ".meta").read_text())
         date = formatdate(timeval=meta["fetched"], usegmt=True)
         if meta.get("status") in CACHED_REDIRECTS:
+            f.close()
             headers = [("x-cache", "HIT"), ("location", meta["location"]), ("Date", date), ("content-length", "0")]
             return httpx.Response(status_code=meta["status"], headers=headers, content=b"", request=req)
 
@@ -310,7 +329,7 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
 
         ct = meta.get("headers", {}).get("content-type", "application/octet-stream")
         ce = meta.get("headers", {}).get("content-encoding")
-        size = os.path.getsize(path)
+        size = meta["body_id"][1]
 
         headers = [
             ("x-cache", "HIT"),
@@ -325,10 +344,12 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
 
         if size < self.streaming_cutoff:
             # If the file is small, just read it and return it
+            with f:
+                content = f.read()
             return httpx.Response(
                 status_code=status_code,
                 headers=headers,
-                content=path.read_bytes(),
+                content=content,
                 request=req,
             )
         else:
@@ -336,7 +357,7 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             return httpx.Response(
                 status_code=status_code,
                 headers=headers,
-                stream=DualFileStream(path),
+                stream=DualFileStream(f),
                 request=req,
             )
 
@@ -378,15 +399,18 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
 
         fresh, path = self._cache.get_if_fresh(host, path, query, self.cache_rules)
 
-        if path:
+        entry = self._cache.open_entry(path) if path else None
+        if entry:
+            f, meta = entry
             if fresh:
-                meta = json.loads(path.with_suffix(path.suffix + ".meta").read_text())
                 if meta.get("status") in CACHED_REDIRECTS and _points_to_itself(request, meta.get("location", "")):
                     logger.info("Ignoring self-redirect cached for %s", request.url)
+                    f.close()
                     return None, None
-                return self._cache_hit_response(request, path), path
+                return self._cache_hit_response(request, f, meta), path
             else:
-                lm = json.loads(path.with_suffix(path.suffix + ".meta").read_text()).get("origin_lm")
+                f.close()
+                lm = meta.get("origin_lm")
                 if lm:
                     request.headers["If-Modified-Since"] = formatdate(timeval=lm, usegmt=True)
                     return None, path
@@ -410,7 +434,12 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             net.read()
             net.close()
             assert path is not None  # must be true
-            return self._cache_hit_response(request, path, status_code=304)
+            entry = self._cache.open_entry(path)
+            if entry:
+                return self._cache_hit_response(request, *entry, status_code=304)
+            # The entry changed during revalidation: fetch the full body
+            del request.headers["If-Modified-Since"]
+            net = self.transport.handle_request(request)
 
         host = request.url.host
         path = request.url.path
@@ -437,7 +466,12 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             await net.aclose()
             assert path is not None  # must be true
             logger.info("304 for %s", request)
-            return self._cache_hit_response(request, path, status_code=304)
+            entry = self._cache.open_entry(path)
+            if entry:
+                return self._cache_hit_response(request, *entry, status_code=304)
+            # The entry changed during revalidation: fetch the full body
+            del request.headers["If-Modified-Since"]
+            net = await transport.handle_async_request(request)
 
         path = self._cache.to_path(request.url.host, request.url.path, request.url.query.decode())
         return self._cache_miss_response(request, net, path, _AsyncTeeToDisk)
