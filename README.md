@@ -154,7 +154,7 @@ with mgr.http_client() as client:
 
 The FileCache implementation ignores response caching headers. Instead, it treats data as "fresh" for a client-provided max age. The max age is defined in a cacherule, as defined above.
 
-Once the max age is expired, the FileCache Transport will revalidate the data using the Last-Modified date. TODO: Revalidate using ETAG as well. 
+Once the max age is expired, the FileCache Transport will revalidate the data using the Last-Modified date. A 304 response restarts the max age. TODO: Revalidate using ETAG as well. 
 
 The FileCache implementation stores files as the raw bytes plus a .meta sidecar. The .meta provides headers, such as Last-Modified, which are used for revalidation. The raw bytes are in the native format - binary files are in their native format, compressed gzip streams are stored as compressed gzip data, etc. 
 

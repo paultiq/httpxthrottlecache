@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+from contextlib import nullcontext
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Optional, Tuple, Union, cast
@@ -163,6 +164,25 @@ class FileCache:
             age = 0
         logger.info("file is %s seconds old, policy allows caching for up to %s", age, cached)
         return (age <= cached, p)
+
+    def renew(self, p: Path, validated: str, date: Optional[str]) -> None:
+        """Restart the max age after a 304, if the entry still has the validated Last-Modified.
+
+        Never waits for the lock: a writer holds it for a whole download, and waiting would block the event loop.
+        If renewal is skipped, the next request revalidates again.
+        """
+        meta_path = self._meta_path(p)
+        tmp = meta_path.with_name(meta_path.name + ".tmp")
+        try:
+            with FileLock(str(p) + ".lock", timeout=0) if self.locking else nullcontext():
+                meta = json.loads(meta_path.read_text())
+                if not meta.get("origin_lm") or formatdate(meta["origin_lm"], usegmt=True) != validated:
+                    return
+                meta["fetched"] = int(parsedate_to_datetime(date).timestamp()) if date else int(time.time())
+                tmp.write_text(json.dumps(meta))
+                os.replace(tmp, meta_path)
+        except (OSError, ValueError) as e:  # includes filelock.Timeout
+            logger.info("Not renewing %s: %s", p, e)
 
     def store_redirect(self, p: Path, status_code: int, location: str, date: Optional[str]) -> None:
         """Store a redirect as an empty body plus its location."""
@@ -434,6 +454,7 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             net.read()
             net.close()
             assert path is not None  # must be true
+            self._cache.renew(path, request.headers["If-Modified-Since"], net.headers.get("Date"))
             entry = self._cache.open_entry(path)
             if entry:
                 return self._cache_hit_response(request, *entry, status_code=304)
@@ -465,6 +486,7 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             await net.aread()
             await net.aclose()
             assert path is not None  # must be true
+            self._cache.renew(path, request.headers["If-Modified-Since"], net.headers.get("Date"))
             logger.info("304 for %s", request)
             entry = self._cache.open_entry(path)
             if entry:
