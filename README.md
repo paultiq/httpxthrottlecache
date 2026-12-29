@@ -156,6 +156,10 @@ The FileCache implementation ignores response caching headers. Instead, it treat
 
 Once the max age is expired, the FileCache Transport will revalidate the data using the Last-Modified date. TODO: Revalidate using ETAG as well. 
 
+A 304 response restarts the max age, counted from the local clock. The `Date` header on later cache hits is the local time of that revalidation. After a 200 response, the max age is counted from the origin's `Date` header.
+
+Callers get a 200 with the cached body after a successful revalidation. The exceptions are requests with their own `If-None-Match` header, or with their own `If-Modified-Since` header when nothing is cached: a 304 is then about the caller's copy, so it is passed through and no cached entry is renewed.
+
 The FileCache implementation stores files as the raw bytes plus a .meta sidecar. The .meta provides headers, such as Last-Modified, which are used for revalidation. The raw bytes are in the native format - binary files are in their native format, compressed gzip streams are stored as compressed gzip data, etc. 
 
 FileCache uses [FileLock](https://pypi.org/project/filelock/) to ensure only one writer to a cached object. This means that (currently) multiple simultaneous cache misses will stack up waiting to write to file. This locking is intended mainly to allow multiple processes to share the same cache. 
