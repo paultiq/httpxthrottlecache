@@ -240,7 +240,7 @@ def test_304_revalidation(fake_primp, limiter, tmp_path, monkeypatch):
         monkeypatch.setattr(time, "time", lambda: t0 + 5)
         r2 = client.get("https://example.com/f")
     assert fake_primp.calls[1][2]["headers"]["if-modified-since"] == lm
-    assert r2.status_code == 304
+    assert r2.status_code == 200
     assert r2.headers["x-cache"] == "HIT"
     assert r1.content == r2.content == b"abc"
 

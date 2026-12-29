@@ -103,14 +103,14 @@ class FileCache:
     def _load_meta(self, p: Path) -> dict[str, Any]:
         try:
             return json.loads(self._meta_path(p).read_text())
-        except (FileNotFoundError, ValueError):  # ValueError: partly written
+        except (OSError, ValueError):  # missing, being replaced (Windows), or partly written
             return {}
 
     def open_entry(self, p: Path) -> Optional[tuple[BinaryIO, dict[str, Any]]]:
         """Open a body with its metadata, or return None if they are not the same version."""
         try:
             f = open(p, "rb")
-        except FileNotFoundError:  # pragma: no cover
+        except OSError:  # missing, or being replaced (Windows)
             return None
         meta = self._load_meta(p)
         if meta.get("body_id") == _body_id(os.fstat(f.fileno())):
@@ -165,7 +165,7 @@ class FileCache:
         logger.info("file is %s seconds old, policy allows caching for up to %s", age, cached)
         return (age <= cached, p)
 
-    def renew(self, p: Path, validated: str, date: Optional[str]) -> None:
+    def renew(self, p: Path, validated: str) -> None:
         """Restart the max age after a 304, if the entry still has the validated Last-Modified.
 
         Never waits for the lock: a writer holds it for a whole download, and waiting would block the event loop.
@@ -178,7 +178,7 @@ class FileCache:
                 meta = json.loads(meta_path.read_text())
                 if not meta.get("origin_lm") or formatdate(meta["origin_lm"], usegmt=True) != validated:
                     return
-                meta["fetched"] = int(parsedate_to_datetime(date).timestamp()) if date else int(time.time())
+                meta["fetched"] = int(time.time())
                 tmp.write_text(json.dumps(meta))
                 os.replace(tmp, meta_path)
         except (OSError, ValueError) as e:  # includes filelock.Timeout
@@ -333,7 +333,7 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         self.transport = transport or httpx.HTTPTransport()
         self.cache_rules = cache_rules
 
-    def _cache_hit_response(self, req: httpx.Request, f: BinaryIO, meta: dict[str, Any], status_code: int = 200):
+    def _cache_hit_response(self, req: httpx.Request, f: BinaryIO, meta: dict[str, Any]):
         """
         TODO: More carefully consider async here. read_text, read_bytes both are blocking.
 
@@ -367,7 +367,7 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             with f:
                 content = f.read()
             return httpx.Response(
-                status_code=status_code,
+                status_code=200,
                 headers=headers,
                 content=content,
                 request=req,
@@ -375,7 +375,7 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         else:
             # If the file is large, stream it
             return httpx.Response(
-                status_code=status_code,
+                status_code=200,
                 headers=headers,
                 stream=DualFileStream(f),
                 request=req,
@@ -448,16 +448,16 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             return response
 
         net = self.transport.handle_request(request)
-        if net.status_code == 304:
+        # With no cached entry, or with If-None-Match, a 304 is about the caller's copy: pass it through
+        if net.status_code == 304 and path and "If-None-Match" not in request.headers:
             logger.info("304 for %s", request)
             # Drain the network response
             net.read()
             net.close()
-            assert path is not None  # must be true
-            self._cache.renew(path, request.headers["If-Modified-Since"], net.headers.get("Date"))
+            self._cache.renew(path, request.headers["If-Modified-Since"])
             entry = self._cache.open_entry(path)
             if entry:
-                return self._cache_hit_response(request, *entry, status_code=304)
+                return self._cache_hit_response(request, *entry)
             # The entry changed during revalidation: fetch the full body
             del request.headers["If-Modified-Since"]
             net = self.transport.handle_request(request)
@@ -481,16 +481,16 @@ class CachingTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             return response
 
         net: httpx.Response = await transport.handle_async_request(request)
-        if net.status_code == 304:
+        # With no cached entry, or with If-None-Match, a 304 is about the caller's copy: pass it through
+        if net.status_code == 304 and path and "If-None-Match" not in request.headers:
             # Drain the network response
             await net.aread()
             await net.aclose()
-            assert path is not None  # must be true
-            self._cache.renew(path, request.headers["If-Modified-Since"], net.headers.get("Date"))
+            self._cache.renew(path, request.headers["If-Modified-Since"])
             logger.info("304 for %s", request)
             entry = self._cache.open_entry(path)
             if entry:
-                return self._cache_hit_response(request, *entry, status_code=304)
+                return self._cache_hit_response(request, *entry)
             # The entry changed during revalidation: fetch the full body
             del request.headers["If-Modified-Since"]
             net = await transport.handle_async_request(request)

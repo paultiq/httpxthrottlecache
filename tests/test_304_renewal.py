@@ -39,8 +39,8 @@ def _check(responses, calls):
     assert calls == [200, 304]
     assert [r.content for r in responses] == [b"body"] * 4
     assert [r.headers["x-cache"] for r in responses] == ["MISS", "HIT", "HIT", "HIT"]
+    assert [r.status_code for r in responses] == [200] * 4
     last = responses[-1]
-    assert last.status_code == 200
     assert last.headers["last-modified"] == OLD
     assert last.headers["content-type"] == "text/plain"
 
@@ -65,6 +65,80 @@ def test_renewal_expires_again(transport, calls, tmp_path):
         meta_path.write_text(json.dumps(meta))
         client.get(URL)
     assert calls == [200, 304, 304]
+
+
+@pytest.mark.parametrize("date", [2 * MAX_AGE, -2 * MAX_AGE, None], ids=["ahead", "behind", "missing"])
+def test_renewal_uses_local_clock(transport, tmp_path, date):
+    headers = {} if date is None else {"date": formatdate(time.time() + date, usegmt=True)}
+    with httpx.Client(transport=transport) as client:
+        client.get(URL)
+        transport.transport = httpx.MockTransport(lambda request: httpx.Response(304, headers=headers))
+        client.get(URL)
+    fetched = json.loads(next(tmp_path.rglob("*.meta")).read_text())["fetched"]
+    assert abs(fetched - time.time()) < 60
+
+
+def _origin_v2(request):
+    """The origin has moved on to v2. If-None-Match takes precedence over If-Modified-Since."""
+    if request.headers.get("if-none-match") == '"v2"':
+        return httpx.Response(304, headers={"etag": '"v2"'})
+    now = formatdate(time.time(), usegmt=True)
+    return httpx.Response(200, headers={"date": now, "last-modified": now}, stream=httpx.ByteStream(b"v2"))
+
+
+def _check_callers_etag(conditional, plain):
+    assert (conditional.status_code, conditional.content) == (304, b"")
+    assert (plain.status_code, plain.headers["x-cache"], plain.content) == (200, "MISS", b"v2")
+
+
+def test_304_for_callers_etag_is_passed_through(transport):
+    """That 304 is about the caller's copy, not the cached one."""
+    with httpx.Client(transport=transport) as client:
+        client.get(URL)
+        transport.transport = httpx.MockTransport(_origin_v2)
+        _check_callers_etag(client.get(URL, headers={"If-None-Match": '"v2"'}), client.get(URL))
+
+
+async def test_304_for_callers_etag_is_passed_through_async(transport):
+    async with httpx.AsyncClient(transport=transport) as client:
+        await client.get(URL)
+        transport.transport = httpx.MockTransport(_origin_v2)
+        _check_callers_etag(await client.get(URL, headers={"If-None-Match": '"v2"'}), await client.get(URL))
+
+
+def test_304_without_cached_entry_is_passed_through(transport, calls):
+    """The caller sent its own If-Modified-Since, and nothing is cached."""
+    with httpx.Client(transport=transport) as client:
+        r = client.get(URL, headers={"If-Modified-Since": OLD})
+        assert (r.status_code, r.content) == (304, b"")
+        assert client.get(URL).content == b"body"
+    assert calls == [304, 200]
+
+
+async def test_304_without_cached_entry_is_passed_through_async(transport, calls):
+    async with httpx.AsyncClient(transport=transport) as client:
+        r = await client.get(URL, headers={"If-Modified-Since": OLD})
+        assert (r.status_code, r.content) == (304, b"")
+        assert (await client.get(URL)).content == b"body"
+    assert calls == [304, 200]
+
+
+@pytest.mark.parametrize("target", ["pathlib.Path.read_text", "builtins.open"], ids=["meta", "body"])
+def test_unreadable_entry_is_a_miss(transport, calls, monkeypatch, target):
+    """Windows can refuse to open a file while it is being replaced."""
+    with httpx.Client(transport=transport) as client:
+        client.get(URL)
+        client.get(URL)
+
+        def refuse(*args, **kwargs):
+            if target == "builtins.open":
+                monkeypatch.undo()  # only the first open, which is the cached body
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(target, refuse)
+        r = client.get(URL)
+    assert (r.status_code, r.headers["x-cache"], r.content) == (200, "MISS", b"body")
+    assert calls == [200, 304, 200]
 
 
 def test_304_does_not_renew_a_newer_entry(transport, calls, tmp_path):
